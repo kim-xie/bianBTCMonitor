@@ -10,7 +10,7 @@ services:
     branch: master
     runtime: node
     region: singapore            # 币安 API 对新加坡节点友好，避免美国节点被限制
-    plan: starter                # 免费计划会休眠，交易系统建议使用 starter 及以上
+    plan: free                   # 免费计划（无访问 15 分钟后自动休眠，不产生计算扣费）
     # package.json 的 build 脚本内部会先执行 npm install --include=dev，
     # 确保 devDependencies（@types/*）被安装后再编译
     buildCommand: npm run build

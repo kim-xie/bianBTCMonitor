@@ -52,20 +52,36 @@ export interface ProxyConfig {
   };
 }
 
+export interface IndexPriceInfo {
+  symbol: string;
+  indexPrice: number;
+  markPrice: number;
+  estimatedSettlePrice: number;
+  time: number;
+}
+
 export class BinanceService {
   private readonly BASE_URL = 'https://api.binance.com/api/v3';
   private readonly FAPI_BASE_URL = 'https://fapi.binance.com/fapi/v1';
   private readonly WS_URL = 'wss://stream.binance.com:9443';
   private readonly SYMBOL = 'BTCUSDT';
+  private readonly proxyConfig?: ProxyConfig;
   private axiosInstance: AxiosInstance;
   private fapiAxiosInstance: AxiosInstance;
   private wsClient?: WebSocket;
   private wsConnected = false;
   private priceListeners: ((price: number) => void)[] = [];
+  private indexListeners: ((info: IndexPriceInfo) => void)[] = [];
+  private latestIndexInfo: IndexPriceInfo | null = null;
+  private lastWsTickAt = 0;
+  private restBannedUntil = 0;
   private reconnectAttempts = 0;
-  private readonly MAX_RECONNECT_ATTEMPTS = 5;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly MAX_RECONNECT_DELAY_MS = 30_000;
+  private readonly WS_FRESH_MS = 15_000;
 
   constructor(proxyConfig?: ProxyConfig) {
+    this.proxyConfig = proxyConfig;
     // 使用封装的axios实例创建函数
     this.axiosInstance = createAxiosInstance(this.BASE_URL, proxyConfig);
     this.fapiAxiosInstance = createAxiosInstance(this.FAPI_BASE_URL, proxyConfig);
@@ -75,25 +91,23 @@ export class BinanceService {
   }
 
   /**
-   * 初始化WebSocket连接
-   */
-  /**
-   * 初始化WebSocket连接 (连接币安事件合约标的指数实时流)
+   * 初始化WebSocket连接 (连接币安合约 markPrice@1s 实时流，含标的指数 i / 标记价 p / 预估结算价 P)
    */
   private initWebSocket(proxyConfig?: ProxyConfig): void {
     try {
+      const cfg = proxyConfig ?? this.proxyConfig;
       // 检查是否有代理配置
-      const proxyUrl = process.env.HTTPS_PROXY || (proxyConfig ? `http://${proxyConfig.host}:${proxyConfig.port}` : undefined);
+      const proxyUrl = process.env.HTTPS_PROXY || (cfg ? `http://${cfg.host}:${cfg.port}` : undefined);
       const proxyAgent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
-      // 切换为事件合约标的指数实时WebSocket流
-      this.wsClient = new WebSocket(`wss://fstream.binance.com/ws/${this.SYMBOL.toLowerCase()}@indexPrice`, {
-        agent: proxyAgent, // 传入代理
+      // markPrice@1s 每秒推送 indexPrice(i)、markPrice(p)、estimatedSettlePrice(P)，无需 REST 轮询
+      this.wsClient = new WebSocket(`wss://fstream.binance.com/ws/${this.SYMBOL.toLowerCase()}@markPrice@1s`, {
+        agent: proxyAgent,
         pingTimeout: 10000,
         pingInterval: 20000
       } as ClientOptions);
 
       this.wsClient.onopen = () => {
-        console.log('币安事件合约标的指数 WebSocket 连接已建立');
+        console.log('币安合约 markPrice@1s (含标的指数) WebSocket 连接已建立');
         this.wsConnected = true;
         this.reconnectAttempts = 0;
       };
@@ -101,12 +115,23 @@ export class BinanceService {
       this.wsClient.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data.toString());
-          // 标的指数流中价格字段为 p，普通ticker中为 c
-          const rawPrice = data.p || data.c;
-          if (rawPrice) {
-            const price = parseFloat(rawPrice);
-            // 通知所有监听器
-            this.priceListeners.forEach(listener => listener(price));
+          // markPrice@1s: i=indexPrice, p=markPrice, P=estimatedSettlePrice, E=eventTime
+          const indexPrice = parseFloat(data.i || data.p || data.c || '0');
+          const markPrice = parseFloat(data.p || data.i || data.c || '0');
+          const estimatedSettlePrice = parseFloat(data.P || data.i || data.p || '0');
+          const eventTime = Number(data.E) || Date.now();
+          if (indexPrice > 0 && Number.isFinite(indexPrice)) {
+            const info: IndexPriceInfo = {
+              symbol: String(data.s || this.SYMBOL),
+              indexPrice,
+              markPrice: markPrice > 0 ? markPrice : indexPrice,
+              estimatedSettlePrice: estimatedSettlePrice > 0 ? estimatedSettlePrice : indexPrice,
+              time: eventTime
+            };
+            this.latestIndexInfo = info;
+            this.lastWsTickAt = Date.now();
+            this.priceListeners.forEach(listener => listener(indexPrice));
+            this.indexListeners.forEach(listener => listener(info));
           }
         } catch (error) {
           console.error('WebSocket消息解析错误:', error);
@@ -126,32 +151,98 @@ export class BinanceService {
 
     } catch (error) {
       console.error('WebSocket初始化失败:', error);
+      this.handleReconnect();
     }
   }
 
   /**
-   * 处理WebSocket重连
+   * 处理WebSocket重连（持续退避重连，上限30秒，不永久放弃）
    */
   private handleReconnect(): void {
-    if (this.reconnectAttempts < this.MAX_RECONNECT_ATTEMPTS) {
-      this.reconnectAttempts++;
-      const delay = Math.pow(2, this.reconnectAttempts) * 1000; // 指数退避
+    if (this.reconnectTimer) return;
+    this.reconnectAttempts++;
+    const delay = Math.min(Math.pow(2, Math.min(this.reconnectAttempts, 5)) * 1000, this.MAX_RECONNECT_DELAY_MS);
+    console.log(`WebSocket重连尝试 #${this.reconnectAttempts}, ${delay}ms后重连...`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.initWebSocket(this.proxyConfig);
+    }, delay);
+  }
 
-      console.log(`WebSocket重连尝试 ${this.reconnectAttempts}/${this.MAX_RECONNECT_ATTEMPTS}, ${delay}ms后重连...`);
+  private recordRestRateLimit(error: any): void {
+    const status = error?.response?.status;
+    if (status !== 418 && status !== 429) return;
+    const msg = String(error?.response?.data?.msg || error?.message || '');
+    const match = msg.match(/banned until (\d{10,13})/i);
+    if (match) {
+      const until = Number(match[1]);
+      if (Number.isFinite(until) && until > Date.now()) {
+        this.restBannedUntil = Math.max(this.restBannedUntil, until);
+        return;
+      }
+    }
+    this.restBannedUntil = Math.max(this.restBannedUntil, Date.now() + 60_000);
+  }
 
-      setTimeout(() => {
-        this.initWebSocket();
-      }, delay);
-    } else {
-      console.error('WebSocket重连次数已达上限，停止重连');
+  private isRestBanned(): boolean {
+    return Date.now() < this.restBannedUntil;
+  }
+
+  getLatestWebSocketIndexInfo(): IndexPriceInfo | null {
+    if (!this.latestIndexInfo) return null;
+    if (Date.now() - this.lastWsTickAt > this.WS_FRESH_MS) return null;
+    return this.latestIndexInfo;
+  }
+
+  addIndexListener(callback: (info: IndexPriceInfo) => void): void {
+    this.indexListeners.push(callback);
+  }
+
+  removeIndexListener(callback: (info: IndexPriceInfo) => void): void {
+    const index = this.indexListeners.indexOf(callback);
+    if (index > -1) {
+      this.indexListeners.splice(index, 1);
     }
   }
 
   /**
-   * 获取当前BTC价格（全量切换为币安事件合约BTC综合标的指数价格）
+   * 获取当前BTC价格（优先直接返回 WebSocket 缓存，避免 REST 限流）
    */
   async getCurrentPrice(): Promise<BinanceTicker> {
-    const maxRetries = 3;
+    const wsInfo = this.getLatestWebSocketIndexInfo();
+    if (wsInfo) {
+      const indexPriceStr = String(wsInfo.indexPrice);
+      const markPriceStr = String(wsInfo.markPrice);
+      return {
+        symbol: wsInfo.symbol,
+        priceChange: '0',
+        priceChangePercent: '0',
+        weightedAvgPrice: indexPriceStr,
+        prevClosePrice: indexPriceStr,
+        lastPrice: indexPriceStr,
+        lastQty: '0',
+        bidPrice: indexPriceStr,
+        bidQty: '0',
+        askPrice: indexPriceStr,
+        askQty: '0',
+        openPrice: indexPriceStr,
+        highPrice: markPriceStr,
+        lowPrice: markPriceStr,
+        volume: '0',
+        quoteVolume: '0',
+        openTime: wsInfo.time,
+        closeTime: wsInfo.time,
+        firstId: 0,
+        lastId: 0,
+        count: 0
+      };
+    }
+
+    if (this.isRestBanned()) {
+      throw new Error(`币安 REST 接口限流退避中，等待 WebSocket 推送`);
+    }
+
+    const maxRetries = 2;
     for (let i = 0; i < maxRetries; i++) {
       try {
         const response = await this.fapiAxiosInstance.get('/premiumIndex', {
@@ -183,9 +274,11 @@ export class BinanceService {
           count: 0
         };
       } catch (error: any) {
+        this.recordRestRateLimit(error);
         console.error(`获取币安事件合约指数价格失败 (尝试 ${i + 1}/${maxRetries}):`, error.message);
+        if (this.isRestBanned()) break;
         if (i < maxRetries - 1) {
-          await new Promise(resolve => setTimeout(resolve, 1500 * (i + 1))); // 指数退避
+          await new Promise(resolve => setTimeout(resolve, 1500 * (i + 1)));
         }
       }
     }
@@ -327,22 +420,40 @@ export class BinanceService {
 
   /**
    * 获取币安事件合约标的指数最新价格与结算预估
-   * 接口: GET https://fapi.binance.com/fapi/v1/premiumIndex
+   * 优先直接返回 WebSocket markPrice@1s 推送缓存（零 REST 权重），仅当 WS 不可用时回退 REST。
    */
-  async getIndexPrice(symbol: string = 'BTCUSDT'): Promise<{ symbol: string; indexPrice: number; markPrice: number; estimatedSettlePrice: number; time: number }> {
+  async getIndexPrice(symbol: string = 'BTCUSDT'): Promise<IndexPriceInfo> {
+    if (symbol.toUpperCase() === this.SYMBOL) {
+      const wsInfo = this.getLatestWebSocketIndexInfo();
+      if (wsInfo) return wsInfo;
+    }
+    if (this.isRestBanned()) {
+      if (this.latestIndexInfo && symbol.toUpperCase() === this.SYMBOL) {
+        return this.latestIndexInfo;
+      }
+      throw new Error('币安 REST 接口限流退避中');
+    }
     try {
       const response = await this.fapiAxiosInstance.get('/premiumIndex', {
         params: { symbol }
       });
       const data = response.data;
-      return {
+      const info: IndexPriceInfo = {
         symbol: data.symbol,
         indexPrice: parseFloat(data.indexPrice),
         markPrice: parseFloat(data.markPrice),
         estimatedSettlePrice: parseFloat(data.estimatedSettlePrice),
         time: data.time
       };
+      if (symbol.toUpperCase() === this.SYMBOL && info.indexPrice > 0) {
+        this.latestIndexInfo = info;
+      }
+      return info;
     } catch (error: any) {
+      this.recordRestRateLimit(error);
+      if (this.latestIndexInfo && symbol.toUpperCase() === this.SYMBOL) {
+        return this.latestIndexInfo;
+      }
       console.error('获取事件合约指数价格失败:', error.message);
       throw error;
     }

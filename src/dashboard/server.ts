@@ -7,9 +7,9 @@ import mongoose from 'mongoose';
 import path from 'path';
 import { TradingSignalService, createExpiryScheduler, msUntilNextOpenExpiry, HOLD_DURATION_MS } from '../services/TradingSignal';
 import { StatisticsService } from '../services/StatisticsService';
-import { BinanceService } from '../services/BinanceService';
+import { BinanceService, IndexPriceInfo } from '../services/BinanceService';
 import { loadClosedSpotComboCandles, settlementPriceForTrade } from '../services/spotComboFeed';
-import PriceDataModel, { IPriceData } from '../models/PriceData';
+import PriceDataModel, { IPriceData, ensurePriceDataMaintenance } from '../models/PriceData';
 import TradeModel, { ensureTradeIndexes } from '../models/Trade';
 import { listStrategyDefinitions } from '../strategies/registry';
 
@@ -82,6 +82,12 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/btc-tr
 mongoose.connect(MONGODB_URI)
   .then(async () => {
     console.log('MongoDB连接成功');
+    // 优先清理超过 7 天的旧 PriceData 快照并建立 TTL 索引，防止 Atlas 512MB 限额锁写
+    try {
+      await ensurePriceDataMaintenance(7);
+    } catch (error) {
+      console.error('PriceData 清理与 TTL 维护失败:', error);
+    }
     try {
       await ensureTradeIndexes();
     } catch (error) {
@@ -92,6 +98,13 @@ mongoose.connect(MONGODB_URI)
     console.log(`初始资金状态: ${currentBalance.toFixed(2)}U`);
   })
   .catch(err => console.error('MongoDB连接失败:', err));
+
+// 每小时兜底清理一次超期 PriceData 快照
+setInterval(() => {
+  if (mongoose.connection.readyState === 1) {
+    ensurePriceDataMaintenance(7).catch((err) => console.error('定时清理 PriceData 失败:', err));
+  }
+}, 60 * 60 * 1000);
 
 // 服务实例
 const tradingSignalService = new TradingSignalService();
@@ -853,69 +866,71 @@ io.on('connection', (socket: any) => {
   });
 });
 
-// 实时价格更新（全量为币安事件合约标的指数）
+// 实时价格更新（全量为币安事件合约标的指数，优先走 WebSocket markPrice@1s 推送，不再每 2 秒轮询 REST）
 let currentPrice = 78000;
 // 78000 只是占位。拿到真实行情前不结单，避免用占位价结算盈亏。
 let livePriceReady = false;
+let lastPricePersistAt = 0;
+const PRICE_PERSIST_INTERVAL_MS = 60_000; // 每分钟落库 1 条快照即可，比每 2 秒节省 30 倍存储
 
-// 监听币安WebSocket实时价格流，毫秒级广播给前端
-binanceService.addPriceListener((price: number) => {
-  if (price && price > 0) {
-    currentPrice = price;
-    livePriceReady = true;
-    io.emit('priceUpdate', {
+const handleLiveIndexInfo = (info: IndexPriceInfo) => {
+  if (!info || !(info.indexPrice > 0)) return;
+  currentPrice = info.indexPrice;
+  livePriceReady = true;
+
+  const isoTime = new Date(info.time || Date.now()).toISOString();
+  io.emit('priceUpdate', {
+    price: currentPrice,
+    markPrice: info.markPrice,
+    estimatedSettlePrice: info.estimatedSettlePrice,
+    timestamp: isoTime
+  });
+
+  io.emit('indexPriceUpdate', {
+    symbol: info.symbol,
+    price: currentPrice,
+    markPrice: info.markPrice,
+    estimatedSettlePrice: info.estimatedSettlePrice,
+    timestamp: isoTime
+  });
+
+  const now = Date.now();
+  if (mongoose.connection.readyState === 1 && now - lastPricePersistAt >= PRICE_PERSIST_INTERVAL_MS) {
+    lastPricePersistAt = now;
+    const priceData: Partial<IPriceData> = {
+      symbol: 'BTCUSDT',
+      timestamp: new Date(info.time || now),
       price: currentPrice,
-      timestamp: new Date().toISOString()
+      volume: 0,
+      high: info.markPrice || currentPrice,
+      low: info.markPrice || currentPrice,
+      open: currentPrice,
+      close: currentPrice
+    };
+    PriceDataModel.create(priceData).catch((err) => {
+      console.error('写入 PriceData 快照失败:', err?.message || err);
     });
-  }
-});
-
-// 全量轮询币安事件合约标的指数最新价格与结算预估
-const updatePrice = async () => {
-  try {
-    const info = await binanceService.getIndexPrice('BTCUSDT');
-    if (info && info.indexPrice > 0) {
-      currentPrice = info.indexPrice;
-      livePriceReady = true;
-
-      const priceData: Partial<IPriceData> = {
-        symbol: 'BTCUSDT',
-        timestamp: new Date(info.time),
-        price: currentPrice,
-        volume: 0,
-        high: info.markPrice || currentPrice,
-        low: info.markPrice || currentPrice,
-        open: currentPrice,
-        close: currentPrice
-      };
-
-      // 毫秒级向前端所有已连接客户端广播事件合约实时行情与结算预估
-      io.emit('priceUpdate', {
-        price: currentPrice,
-        markPrice: info.markPrice,
-        estimatedSettlePrice: info.estimatedSettlePrice,
-        timestamp: new Date(info.time).toISOString()
-      });
-
-      io.emit('indexPriceUpdate', {
-        symbol: info.symbol,
-        price: currentPrice,
-        markPrice: info.markPrice,
-        estimatedSettlePrice: info.estimatedSettlePrice,
-        timestamp: new Date(info.time).toISOString()
-      });
-
-      // 保存到数据库
-      await PriceDataModel.create(priceData);
-    }
-  } catch (error) {
-    console.error('获取事件合约指数价格失败:', error);
   }
 };
 
-// 启动价格更新定时器：先拉一次，再每2秒轮询。到期结单要等这次真实行情。
-updatePrice();
-setInterval(updatePrice, 2000);
+// 监听币安 WebSocket markPrice@1s 实时流（零 REST 权重，避免 418 封 IP）
+binanceService.addIndexListener(handleLiveIndexInfo);
+
+// 仅当 WebSocket 未就绪或断线超 15 秒时，按 30 秒低频回退 REST 兜底
+const fallbackRestPriceUpdate = async () => {
+  if (binanceService.getLatestWebSocketIndexInfo()) return;
+  try {
+    const info = await binanceService.getIndexPrice('BTCUSDT');
+    if (info && info.indexPrice > 0) {
+      handleLiveIndexInfo(info);
+    }
+  } catch (error: any) {
+    console.error('兜底获取事件合约指数价格失败:', error?.message || error);
+  }
+};
+
+setTimeout(fallbackRestPriceUpdate, 3000);
+setInterval(fallbackRestPriceUpdate, 30_000);
 
 /**
  * 确保获取的是已收盘的5分钟K线

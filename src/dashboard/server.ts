@@ -870,6 +870,8 @@ io.on('connection', (socket: any) => {
 let currentPrice = 78000;
 // 78000 只是占位。拿到真实行情前不结单，避免用占位价结算盈亏。
 let livePriceReady = false;
+let lastLivePriceAt = 0;
+const LIVE_PRICE_FRESH_MS = 60_000;
 let lastPricePersistAt = 0;
 const PRICE_PERSIST_INTERVAL_MS = 60_000; // 每分钟落库 1 条快照即可，比每 2 秒节省 30 倍存储
 
@@ -877,6 +879,7 @@ const handleLiveIndexInfo = (info: IndexPriceInfo) => {
   if (!info || !(info.indexPrice > 0)) return;
   currentPrice = info.indexPrice;
   livePriceReady = true;
+  lastLivePriceAt = Date.now();
 
   const isoTime = new Date(info.time || Date.now()).toISOString();
   io.emit('priceUpdate', {
@@ -1181,7 +1184,7 @@ const updateTradeResults = async (): Promise<number> => {
       try {
         price = await settlementPriceForTrade(
           trade,
-          livePriceReady ? currentPrice : 0,
+          livePriceReady && Date.now() - lastLivePriceAt < LIVE_PRICE_FRESH_MS ? currentPrice : 0,
           Date.now(),
           (interval, limit, startTime, endTime) => binanceService.getSpotKlines(interval, limit, startTime, endTime)
         );

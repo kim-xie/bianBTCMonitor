@@ -77,6 +77,7 @@ export class BinanceService {
   private restBannedUntil = 0;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsWatchdog: ReturnType<typeof setInterval> | null = null;
   private readonly MAX_RECONNECT_DELAY_MS = 30_000;
   private readonly WS_FRESH_MS = 15_000;
 
@@ -110,6 +111,16 @@ export class BinanceService {
         console.log('币安合约 markPrice@1s (含标的指数) WebSocket 连接已建立');
         this.wsConnected = true;
         this.reconnectAttempts = 0;
+        this.lastWsTickAt = Date.now();
+        // 静默断线不会触发 close，超时无推送就主动断开重连
+        if (this.wsWatchdog) clearInterval(this.wsWatchdog);
+        const ws = this.wsClient;
+        this.wsWatchdog = setInterval(() => {
+          if (Date.now() - this.lastWsTickAt > this.WS_FRESH_MS) {
+            console.warn('markPrice@1s 超时无推送，强制重连');
+            ws?.terminate();
+          }
+        }, 5000);
       };
 
       this.wsClient.onmessage = (event) => {
@@ -141,6 +152,7 @@ export class BinanceService {
       this.wsClient.onclose = () => {
         console.log('WebSocket连接已关闭');
         this.wsConnected = false;
+        if (this.wsWatchdog) { clearInterval(this.wsWatchdog); this.wsWatchdog = null; }
         this.handleReconnect();
       };
 
@@ -427,11 +439,9 @@ export class BinanceService {
       const wsInfo = this.getLatestWebSocketIndexInfo();
       if (wsInfo) return wsInfo;
     }
+    // 不再把过期缓存当实时价返回，否则K线收盘会被冻结在旧价
     if (this.isRestBanned()) {
-      if (this.latestIndexInfo && symbol.toUpperCase() === this.SYMBOL) {
-        return this.latestIndexInfo;
-      }
-      throw new Error('币安 REST 接口限流退避中');
+      return this.indexPriceFromKline(symbol);
     }
     try {
       const response = await this.fapiAxiosInstance.get('/premiumIndex', {
@@ -451,12 +461,17 @@ export class BinanceService {
       return info;
     } catch (error: any) {
       this.recordRestRateLimit(error);
-      if (this.latestIndexInfo && symbol.toUpperCase() === this.SYMBOL) {
-        return this.latestIndexInfo;
-      }
-      console.error('获取事件合约指数价格失败:', error.message);
-      throw error;
+      console.error('获取事件合约指数价格失败，改用1m指数K线:', error.message);
+      return this.indexPriceFromKline(symbol);
     }
+  }
+
+  /** premiumIndex 不可用时，用最新 1m 指数K线收盘价兜底（无标记价/预估结算价，取同值） */
+  private async indexPriceFromKline(symbol: string): Promise<IndexPriceInfo> {
+    const [k] = await this.getIndexPriceKlines(symbol.toUpperCase(), '1m', 1);
+    const price = k ? parseFloat(k.close) : NaN;
+    if (!(price > 0)) throw new Error('指数价格暂不可用');
+    return { symbol: symbol.toUpperCase(), indexPrice: price, markPrice: price, estimatedSettlePrice: price, time: Date.now() };
   }
 
   /**

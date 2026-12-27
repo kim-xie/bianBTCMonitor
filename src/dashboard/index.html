@@ -4234,6 +4234,8 @@
       const isInitialScrollRef = React.useRef(true);
       const prevPriceRef = React.useRef(null);
       const currentPriceRef = React.useRef(null);
+      const lastTickTimeRef = React.useRef(0);
+      const lastTickReceivedAtRef = React.useRef(0);
       const countdownRef = React.useRef('--:--');
       const countdownBadgeElRef = React.useRef(null);
       const isUserScrolledAwayRef = React.useRef(false);
@@ -4590,15 +4592,33 @@
         };
       }, [socket]);
 
+      // 校验行情时间戳是否新鲜且未倒退，防止陈旧快照拉回当前K线
+      const acceptTickTimestamp = (tsMs) => {
+        const nowMs = Date.now();
+        const tickMs = Number(tsMs);
+        if (Number.isFinite(tickMs) && tickMs > 0) {
+          if (nowMs - tickMs > 60_000) return null;
+          if (lastTickTimeRef.current > 0 && tickMs + 2000 < lastTickTimeRef.current) return null;
+          if (tickMs > lastTickTimeRef.current) lastTickTimeRef.current = tickMs;
+          lastTickReceivedAtRef.current = nowMs;
+          return Math.abs(nowMs - tickMs) < 30_000 ? tickMs : nowMs;
+        }
+        lastTickReceivedAtRef.current = nowMs;
+        return nowMs;
+      };
+
       // 实时将价格更新到最新一根K线
-      const updateLatestCandle = (price, vol = 0) => {
-        if (price == null || isNaN(price) || price <= 0) return;
+      const updateLatestCandle = (price, vol = 0, tsMs = Date.now()) => {
+        if (price == null || isNaN(price) || price <= 0) return false;
+        const effectiveMs = acceptTickTimestamp(tsMs);
+        if (effectiveMs == null) return false;
+
         const p = parseFloat(price);
         currentPriceRef.current = p;
         setCurrentPrice(p);
 
         if (candleSeriesRef.current && candlesRef.current && candlesRef.current.length > 0) {
-          const nowSec = Math.floor(Date.now() / 1000);
+          const nowSec = Math.floor(effectiveMs / 1000);
           const currentBarTime = Math.floor(nowSec / 300) * 300;
           const lastIdx = candlesRef.current.length - 1;
           const last = candlesRef.current[lastIdx];
@@ -4631,6 +4651,7 @@
             fixScrollToRight(true);
           }
         }
+        return true;
       };
 
       // 获取5分钟K线数据
@@ -4699,8 +4720,14 @@
             const lastExisting = existing[existing.length - 1];
             const newBars = uniqueCandles.filter(c => c.time > lastExisting.time);
             const latestCandle = uniqueCandles[uniqueCandles.length - 1];
+            const hasFreshLiveTick = (Date.now() - lastTickReceivedAtRef.current < 5000) && currentPriceRef.current > 0;
 
             if (newBars.length > 0) {
+              // 先用交易所最终收盘价校准刚结束的前一根K线，再追加新K线
+              const closedPrev = uniqueCandles.find(c => c.time === lastExisting.time);
+              if (closedPrev && candleSeriesRef.current) {
+                candleSeriesRef.current.update(closedPrev);
+              }
               candlesRef.current = uniqueCandles;
               newBars.forEach(bar => {
                 if (candleSeriesRef.current) candleSeriesRef.current.update(bar);
@@ -4710,39 +4737,51 @@
               if (!isUserScrolledAwayRef.current) {
                 fixScrollToRight(false);
               }
-            } else if (latestCandle) {
+              if (latestCandle && !hasFreshLiveTick) {
+                currentPriceRef.current = latestCandle.close;
+                setCurrentPrice(latestCandle.close);
+              }
+            } else if (latestCandle && latestCandle.time === lastExisting.time) {
               const lastIdx = existing.length - 1;
               const prevLast = existing[lastIdx];
+              const merged = hasFreshLiveTick
+                ? {
+                    ...latestCandle,
+                    high: Math.max(latestCandle.high, currentPriceRef.current),
+                    low: Math.min(latestCandle.low, currentPriceRef.current),
+                    close: currentPriceRef.current
+                  }
+                : latestCandle;
               if (
                 !prevLast ||
-                prevLast.close !== latestCandle.close ||
-                prevLast.high !== latestCandle.high ||
-                prevLast.low !== latestCandle.low ||
-                prevLast.volume !== latestCandle.volume
+                prevLast.open !== merged.open ||
+                prevLast.close !== merged.close ||
+                prevLast.high !== merged.high ||
+                prevLast.low !== merged.low ||
+                prevLast.volume !== merged.volume
               ) {
-                existing[lastIdx] = latestCandle;
-                if (candleSeriesRef.current) candleSeriesRef.current.update(latestCandle);
+                existing[lastIdx] = merged;
+                if (candleSeriesRef.current) candleSeriesRef.current.update(merged);
                 applyEma50(existing, false);
               }
-            }
-
-            if (latestCandle) {
-              currentPriceRef.current = latestCandle.close;
-              setCurrentPrice(latestCandle.close);
+              if (!hasFreshLiveTick) {
+                currentPriceRef.current = merged.close;
+                setCurrentPrice(merged.close);
+              }
             }
           }
 
-          // 若处于事件合约指数模式，额外拉取最新的指数行情与结算预估
-          if (src === 'index') {
+          // 若处于事件合约指数模式且最近3秒没有实时流推送，才补拉一次指数行情与结算预估
+          if (src === 'index' && Date.now() - lastTickReceivedAtRef.current >= 3000) {
             try {
               const pRes = await fetch('/api/index-price');
               if (pRes.ok) {
                 const pData = await pRes.json();
-                if (pData.estimatedSettlePrice) setEstimatedSettle(pData.estimatedSettlePrice);
-                if (pData.markPrice) setMarkPrice(pData.markPrice);
-                if (pData.indexPrice) {
-                  setCurrentPrice(pData.indexPrice);
-                  updateLatestCandle(pData.indexPrice);
+                const ts = Number(pData.time) || 0;
+                const applied = pData.indexPrice ? updateLatestCandle(pData.indexPrice, 0, ts) : false;
+                if (applied) {
+                  if (pData.estimatedSettlePrice) setEstimatedSettle(parseFloat(pData.estimatedSettlePrice));
+                  if (pData.markPrice) setMarkPrice(parseFloat(pData.markPrice));
                 }
               }
             } catch (e) {
@@ -5043,13 +5082,14 @@
           } else if (currentPrice < prevPriceRef.current) {
             setPriceFlash('down');
           }
+          prevPriceRef.current = currentPrice;
           const timer = setTimeout(() => setPriceFlash(''), 600);
           return () => clearTimeout(timer);
         }
         prevPriceRef.current = currentPrice;
       }, [currentPrice]);
 
-      // 1. 直连币安官方 WebSocket 事件合约标的指数实时流
+      // 1. 直连币安官方 WebSocket 合约 markPrice@1s 实时流（新路由 /market/ws/，i=标的指数, p=标记价, P=预估结算价）
       useEffect(() => {
         let ws = null;
         let isUnmounted = false;
@@ -5058,15 +5098,19 @@
         const connectBinanceWs = () => {
           if (isUnmounted) return;
           try {
-            ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@indexPrice');
+            ws = new WebSocket('wss://fstream.binance.com/market/ws/btcusdt@markPrice@1s');
 
             ws.onmessage = (event) => {
               try {
                 const msg = JSON.parse(event.data);
-                const rawPrice = msg.p || msg.c;
-                if (!rawPrice) return;
-                const p = parseFloat(rawPrice);
-                updateLatestCandle(p);
+                const rawIndex = msg.i;
+                if (!rawIndex) return;
+                const p = parseFloat(rawIndex);
+                const eventTime = Number(msg.E) || Date.now();
+                if (updateLatestCandle(p, 0, eventTime)) {
+                  if (msg.p) setMarkPrice(parseFloat(msg.p));
+                  if (msg.P) setEstimatedSettle(parseFloat(msg.P));
+                }
               } catch (err) {}
             };
 
@@ -5095,37 +5139,37 @@
         };
       }, []);
 
-      // 2. 监听服务端 Socket.IO 实时价格更新（双通道保障：priceUpdate 与 indexPriceUpdate）
+      // 2. 监听服务端 Socket.IO 实时价格更新（仅订阅 indexPriceUpdate，避免与 priceUpdate 同帧重复触发）
       useEffect(() => {
         if (!socket) return;
 
         const handlePrice = (data) => {
           if (!data || !data.price) return;
-          if (data.estimatedSettlePrice) setEstimatedSettle(parseFloat(data.estimatedSettlePrice));
-          if (data.markPrice) setMarkPrice(parseFloat(data.markPrice));
-          updateLatestCandle(data.price);
+          const tsMs = data.timestamp ? new Date(data.timestamp).getTime() : Date.now();
+          if (updateLatestCandle(data.price, 0, tsMs)) {
+            if (data.estimatedSettlePrice) setEstimatedSettle(parseFloat(data.estimatedSettlePrice));
+            if (data.markPrice) setMarkPrice(parseFloat(data.markPrice));
+          }
         };
 
-        socket.on('priceUpdate', handlePrice);
         socket.on('indexPriceUpdate', handlePrice);
 
         return () => {
-          socket.off('priceUpdate', handlePrice);
           socket.off('indexPriceUpdate', handlePrice);
         };
       }, [socket]);
 
-      // 3. 事件合约指数 2秒 高频保底轮询（无论用户网络/代理环境如何，都绝对持续跳动不卡顿）
+      // 3. 事件合约指数保底轮询（仅当实时 WS / Socket.IO 超过 3 秒无推送时才触发，避免正常推送期与 REST 抖动冲突）
       useEffect(() => {
         const pollIndexTick = async () => {
+          if (Date.now() - lastTickReceivedAtRef.current < 3000) return;
           try {
             const res = await fetch('/api/index-price');
             if (res.ok) {
               const data = await res.json();
-              if (data.estimatedSettlePrice) setEstimatedSettle(parseFloat(data.estimatedSettlePrice));
-              if (data.markPrice) setMarkPrice(parseFloat(data.markPrice));
-              if (data.indexPrice) {
-                updateLatestCandle(data.indexPrice);
+              if (data.indexPrice && updateLatestCandle(data.indexPrice, 0, data.time)) {
+                if (data.estimatedSettlePrice) setEstimatedSettle(parseFloat(data.estimatedSettlePrice));
+                if (data.markPrice) setMarkPrice(parseFloat(data.markPrice));
               }
             }
           } catch (e) {}

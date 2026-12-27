@@ -877,6 +877,7 @@ const PRICE_PERSIST_INTERVAL_MS = 60_000; // 每分钟落库 1 条快照即可�
 
 const handleLiveIndexInfo = (info: IndexPriceInfo) => {
   if (!info || !(info.indexPrice > 0)) return;
+  if (info.time && Date.now() - info.time > 60_000) return;
   currentPrice = info.indexPrice;
   livePriceReady = true;
   lastLivePriceAt = Date.now();
@@ -933,7 +934,7 @@ const fallbackRestPriceUpdate = async () => {
 };
 
 setTimeout(fallbackRestPriceUpdate, 3000);
-setInterval(fallbackRestPriceUpdate, 30_000);
+setInterval(fallbackRestPriceUpdate, 15_000);
 
 /**
  * 确保获取的是已收盘的5分钟K线

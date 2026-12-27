@@ -787,26 +787,41 @@
         return () => clearTimeout(timer);
       }, [priceFlash]);
 
-      // 实时数据流：币安官方 WebSocket + 服务端 Socket.IO + 2s 轮询 (三通道热备)
+      // 实时数据流：币安官方 WebSocket (/market/ws/btcusdt@markPrice@1s) + 服务端 Socket.IO + 保底轮询
       useEffect(() => {
         let ws = null;
         let isUnmounted = false;
         let reconnectTimer = null;
+        let lastTickTimeMs = 0;
+        let lastTickReceivedAt = 0;
+
+        const applyFreshTick = (price, tsMs) => {
+          const nowMs = Date.now();
+          const t = Number(tsMs);
+          if (Number.isFinite(t) && t > 0) {
+            if (nowMs - t > 60_000) return false;
+            if (lastTickTimeMs > 0 && t + 2000 < lastTickTimeMs) return false;
+            if (t > lastTickTimeMs) lastTickTimeMs = t;
+          }
+          lastTickReceivedAt = nowMs;
+          updateRealtimePrice(price);
+          if (!isUnmounted) setStreamStatus('live');
+          return true;
+        };
 
         const connectBinanceWs = () => {
           if (isUnmounted) return;
           try {
-            ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@indexPrice');
+            ws = new WebSocket('wss://fstream.binance.com/market/ws/btcusdt@markPrice@1s');
             ws.onopen = () => {
               if (!isUnmounted) setStreamStatus('live');
             };
             ws.onmessage = (event) => {
               try {
                 const msg = JSON.parse(event.data);
-                const rawPrice = msg.p || msg.c;
-                if (!rawPrice) return;
-                updateRealtimePrice(parseFloat(rawPrice));
-                if (!isUnmounted) setStreamStatus('live');
+                const rawIndex = msg.i;
+                if (!rawIndex) return;
+                applyFreshTick(parseFloat(rawIndex), Number(msg.E) || Date.now());
               } catch (err) {}
             };
             ws.onerror = () => {
@@ -834,25 +849,24 @@
             socket = io();
             const handlePrice = (data) => {
               if (!data || !data.price) return;
-              updateRealtimePrice(parseFloat(data.price));
-              setStreamStatus('live');
+              const tsMs = data.timestamp ? new Date(data.timestamp).getTime() : Date.now();
+              applyFreshTick(parseFloat(data.price), tsMs);
             };
-            socket.on('priceUpdate', handlePrice);
             socket.on('indexPriceUpdate', handlePrice);
           } catch (err) {
             console.warn('Socket.IO 连接异常:', err);
           }
         }
 
-        // 3. 高频轮询保底 (每2秒轮询 /api/index-price)
+        // 3. 保底轮询 (仅当 WS/Socket.IO 超过 3 秒无推送时才回退 /api/index-price)
         const pollTimer = setInterval(async () => {
+          if (Date.now() - lastTickReceivedAt < 3000) return;
           try {
             const res = await fetch('/api/index-price');
             if (res.ok) {
               const data = await res.json();
               if (data.indexPrice) {
-                updateRealtimePrice(parseFloat(data.indexPrice));
-                setStreamStatus('live');
+                applyFreshTick(parseFloat(data.indexPrice), data.time);
               }
             }
           } catch (e) {}

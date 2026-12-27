@@ -74,12 +74,18 @@ export class BinanceService {
   private indexListeners: ((info: IndexPriceInfo) => void)[] = [];
   private latestIndexInfo: IndexPriceInfo | null = null;
   private lastWsTickAt = 0;
+  private wsOpenedAt = 0;
   private restBannedUntil = 0;
+  private restIndexCache: { info: IndexPriceInfo; fetchedAt: number } | null = null;
+  private restIndexInflight: Promise<IndexPriceInfo> | null = null;
+  private indexKlineCache = new Map<string, { data: BinanceKline[]; fetchedAt: number }>();
+  private indexKlineInflight = new Map<string, Promise<BinanceKline[]>>();
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private wsWatchdog: ReturnType<typeof setInterval> | null = null;
   private readonly MAX_RECONNECT_DELAY_MS = 30_000;
   private readonly WS_FRESH_MS = 15_000;
+  private readonly MAX_TICK_AGE_MS = 60_000;
 
   constructor(proxyConfig?: ProxyConfig) {
     this.proxyConfig = proxyConfig;
@@ -100,8 +106,8 @@ export class BinanceService {
       // 检查是否有代理配置
       const proxyUrl = process.env.HTTPS_PROXY || (cfg ? `http://${cfg.host}:${cfg.port}` : undefined);
       const proxyAgent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
-      // markPrice@1s 每秒推送 indexPrice(i)、markPrice(p)、estimatedSettlePrice(P)，无需 REST 轮询
-      this.wsClient = new WebSocket(`wss://fstream.binance.com/ws/${this.SYMBOL.toLowerCase()}@markPrice@1s`, {
+      // 币安 2026-04-23 起合约行情流拆分为 /market/ws/，旧的 /ws/ 能建连但不再推送 markPrice@1s
+      this.wsClient = new WebSocket(`wss://fstream.binance.com/market/ws/${this.SYMBOL.toLowerCase()}@markPrice@1s`, {
         agent: proxyAgent,
         pingTimeout: 10000,
         pingInterval: 20000
@@ -110,13 +116,14 @@ export class BinanceService {
       this.wsClient.onopen = () => {
         console.log('币安合约 markPrice@1s (含标的指数) WebSocket 连接已建立');
         this.wsConnected = true;
-        this.reconnectAttempts = 0;
-        this.lastWsTickAt = Date.now();
-        // 静默断线不会触发 close，超时无推送就主动断开重连
+        // 只记录建连时间供 watchdog 计算首包宽限期，绝不伪造 lastWsTickAt，避免把陈旧缓存当实时价返回
+        this.wsOpenedAt = Date.now();
+        // 静默断线或无推送时不会触发 close，超时无推送就主动断开重连
         if (this.wsWatchdog) clearInterval(this.wsWatchdog);
         const ws = this.wsClient;
         this.wsWatchdog = setInterval(() => {
-          if (Date.now() - this.lastWsTickAt > this.WS_FRESH_MS) {
+          const lastActivity = Math.max(this.wsOpenedAt, this.lastWsTickAt);
+          if (Date.now() - lastActivity > this.WS_FRESH_MS) {
             console.warn('markPrice@1s 超时无推送，强制重连');
             ws?.terminate();
           }
@@ -126,12 +133,13 @@ export class BinanceService {
       this.wsClient.onmessage = (event) => {
         try {
           const data = JSON.parse(event.data.toString());
-          // markPrice@1s: i=indexPrice, p=markPrice, P=estimatedSettlePrice, E=eventTime
-          const indexPrice = parseFloat(data.i || data.p || data.c || '0');
-          const markPrice = parseFloat(data.p || data.i || data.c || '0');
-          const estimatedSettlePrice = parseFloat(data.P || data.i || data.p || '0');
+          // markPrice@1s: 严格只取 i=标的指数价 (Event Contracts 结算口径)，不混用 p=标记价
+          const indexPrice = parseFloat(data.i || '0');
+          const markPrice = parseFloat(data.p || data.i || '0');
+          const estimatedSettlePrice = parseFloat(data.P || data.i || '0');
           const eventTime = Number(data.E) || Date.now();
-          if (indexPrice > 0 && Number.isFinite(indexPrice)) {
+          const now = Date.now();
+          if (indexPrice > 0 && Number.isFinite(indexPrice) && now - eventTime <= this.MAX_TICK_AGE_MS) {
             const info: IndexPriceInfo = {
               symbol: String(data.s || this.SYMBOL),
               indexPrice,
@@ -139,8 +147,9 @@ export class BinanceService {
               estimatedSettlePrice: estimatedSettlePrice > 0 ? estimatedSettlePrice : indexPrice,
               time: eventTime
             };
+            this.reconnectAttempts = 0;
             this.latestIndexInfo = info;
-            this.lastWsTickAt = Date.now();
+            this.lastWsTickAt = now;
             this.priceListeners.forEach(listener => listener(indexPrice));
             this.indexListeners.forEach(listener => listener(info));
           }
@@ -202,7 +211,9 @@ export class BinanceService {
 
   getLatestWebSocketIndexInfo(): IndexPriceInfo | null {
     if (!this.latestIndexInfo) return null;
-    if (Date.now() - this.lastWsTickAt > this.WS_FRESH_MS) return null;
+    const now = Date.now();
+    if (now - this.lastWsTickAt > this.WS_FRESH_MS) return null;
+    if (now - this.latestIndexInfo.time > this.MAX_TICK_AGE_MS) return null;
     return this.latestIndexInfo;
   }
 
@@ -393,77 +404,135 @@ export class BinanceService {
    * 接口: GET https://fapi.binance.com/fapi/v1/indexPriceKlines
    */
   async getIndexPriceKlines(pair: string = 'BTCUSDT', interval: string = '5m', limit: number = 250, startTime?: number, endTime?: number): Promise<BinanceKline[]> {
-    const maxRetries = 3;
-    for (let i = 0; i < maxRetries; i++) {
-      try {
-        const response = await this.fapiAxiosInstance.get('/indexPriceKlines', {
-          params: {
-            pair,
-            interval,
-            limit,
-            ...(startTime && { startTime }),
-            ...(endTime && { endTime })
-          }
-        });
+    const canCache = startTime === undefined && endTime === undefined && limit <= 300;
+    const cacheKey = `${pair.toUpperCase()}:${interval}:${limit}`;
+    const cacheTtlMs = limit <= 5 ? 1500 : 3000;
 
-        return response.data.map((kline: any[]) => ({
-          openTime: kline[0],
-          open: kline[1],
-          high: kline[2],
-          low: kline[3],
-          close: kline[4],
-          volume: kline[5] || '0',
-          closeTime: kline[6],
-          quoteAssetVolume: kline[7] || '0',
-          numberOfTrades: kline[8] || 0,
-          takerBuyBaseAssetVolume: kline[9] || '0',
-          takerBuyQuoteAssetVolume: kline[10] || '0',
-          ignore: kline[11] || '0'
-        }));
-      } catch (error: any) {
-        console.error(`获取事件合约指数K线失败 (尝试 ${i + 1}/${maxRetries}):`, error.message);
-        if (i < maxRetries - 1) {
-          await new Promise(resolve => setTimeout(resolve, 1500 * (i + 1)));
+    if (canCache) {
+      const cached = this.indexKlineCache.get(cacheKey);
+      if (cached && Date.now() - cached.fetchedAt < cacheTtlMs) {
+        return cached.data;
+      }
+      const inflight = this.indexKlineInflight.get(cacheKey);
+      if (inflight) return inflight;
+    }
+
+    const fetchTask = (async () => {
+      const maxRetries = 3;
+      for (let i = 0; i < maxRetries; i++) {
+        try {
+          const response = await this.fapiAxiosInstance.get('/indexPriceKlines', {
+            params: {
+              pair,
+              interval,
+              limit,
+              ...(startTime && { startTime }),
+              ...(endTime && { endTime })
+            }
+          });
+
+          const mapped: BinanceKline[] = response.data.map((kline: any[]) => ({
+            openTime: kline[0],
+            open: kline[1],
+            high: kline[2],
+            low: kline[3],
+            close: kline[4],
+            volume: kline[5] || '0',
+            closeTime: kline[6],
+            quoteAssetVolume: kline[7] || '0',
+            numberOfTrades: kline[8] || 0,
+            takerBuyBaseAssetVolume: kline[9] || '0',
+            takerBuyQuoteAssetVolume: kline[10] || '0',
+            ignore: kline[11] || '0'
+          }));
+
+          if (canCache) {
+            this.indexKlineCache.set(cacheKey, { data: mapped, fetchedAt: Date.now() });
+          }
+          return mapped;
+        } catch (error: any) {
+          this.recordRestRateLimit(error);
+          console.error(`获取事件合约指数K线失败 (尝试 ${i + 1}/${maxRetries}):`, error.message);
+          if (this.isRestBanned()) break;
+          if (i < maxRetries - 1) {
+            await new Promise(resolve => setTimeout(resolve, 1500 * (i + 1)));
+          }
         }
       }
+      throw new Error('无法获取事件合约指数K线数据，所有重试都失败了');
+    })();
+
+    if (canCache) {
+      this.indexKlineInflight.set(cacheKey, fetchTask);
+      fetchTask.finally(() => this.indexKlineInflight.delete(cacheKey)).catch(() => {});
     }
-    throw new Error('无法获取事件合约指数K线数据，所有重试都失败了');
+    return fetchTask;
   }
 
   /**
    * 获取币安事件合约标的指数最新价格与结算预估
-   * 优先直接返回 WebSocket markPrice@1s 推送缓存（零 REST 权重），仅当 WS 不可用时回退 REST。
+   * 优先直接返回 WebSocket markPrice@1s 推送缓存（零 REST 权重），仅当 WS 不可用时回退 REST（带 1.5s 短缓存与并发去重）。
    */
   async getIndexPrice(symbol: string = 'BTCUSDT'): Promise<IndexPriceInfo> {
-    if (symbol.toUpperCase() === this.SYMBOL) {
+    const normalized = symbol.toUpperCase();
+    if (normalized === this.SYMBOL) {
       const wsInfo = this.getLatestWebSocketIndexInfo();
       if (wsInfo) return wsInfo;
-    }
-    // 不再把过期缓存当实时价返回，否则K线收盘会被冻结在旧价
-    if (this.isRestBanned()) {
-      return this.indexPriceFromKline(symbol);
-    }
-    try {
-      const response = await this.fapiAxiosInstance.get('/premiumIndex', {
-        params: { symbol }
-      });
-      const data = response.data;
-      const info: IndexPriceInfo = {
-        symbol: data.symbol,
-        indexPrice: parseFloat(data.indexPrice),
-        markPrice: parseFloat(data.markPrice),
-        estimatedSettlePrice: parseFloat(data.estimatedSettlePrice),
-        time: data.time
-      };
-      if (symbol.toUpperCase() === this.SYMBOL && info.indexPrice > 0) {
-        this.latestIndexInfo = info;
+
+      if (
+        this.restIndexCache &&
+        Date.now() - this.restIndexCache.fetchedAt < 1500 &&
+        Date.now() - this.restIndexCache.info.time <= this.MAX_TICK_AGE_MS
+      ) {
+        return this.restIndexCache.info;
       }
-      return info;
-    } catch (error: any) {
-      this.recordRestRateLimit(error);
-      console.error('获取事件合约指数价格失败，改用1m指数K线:', error.message);
-      return this.indexPriceFromKline(symbol);
+      if (this.restIndexInflight) {
+        return this.restIndexInflight;
+      }
     }
+
+    const fetchRest = (async (): Promise<IndexPriceInfo> => {
+      // 不再把过期缓存当实时价返回，否则K线收盘会被冻结在旧价
+      if (this.isRestBanned()) {
+        return this.indexPriceFromKline(normalized);
+      }
+      try {
+        const response = await this.fapiAxiosInstance.get('/premiumIndex', {
+          params: { symbol: normalized }
+        });
+        const data = response.data;
+        const eventTime = Number(data.time) || Date.now();
+        const indexPrice = parseFloat(data.indexPrice);
+        if (!(indexPrice > 0) || Date.now() - eventTime > this.MAX_TICK_AGE_MS) {
+          return this.indexPriceFromKline(normalized);
+        }
+        const info: IndexPriceInfo = {
+          symbol: data.symbol || normalized,
+          indexPrice,
+          markPrice: parseFloat(data.markPrice) || indexPrice,
+          estimatedSettlePrice: parseFloat(data.estimatedSettlePrice) || indexPrice,
+          time: eventTime
+        };
+        if (normalized === this.SYMBOL) {
+          this.restIndexCache = { info, fetchedAt: Date.now() };
+        }
+        return info;
+      } catch (error: any) {
+        this.recordRestRateLimit(error);
+        console.error('获取事件合约指数价格失败，改用1m指数K线:', error.message);
+        const fallback = await this.indexPriceFromKline(normalized);
+        if (normalized === this.SYMBOL) {
+          this.restIndexCache = { info: fallback, fetchedAt: Date.now() };
+        }
+        return fallback;
+      }
+    })();
+
+    if (normalized === this.SYMBOL) {
+      this.restIndexInflight = fetchRest;
+      fetchRest.finally(() => { this.restIndexInflight = null; }).catch(() => {});
+    }
+    return fetchRest;
   }
 
   /** premiumIndex 不可用时，用最新 1m 指数K线收盘价兜底（无标记价/预估结算价，取同值） */
